@@ -27,8 +27,12 @@ type Entry struct {
 
 	KeyID   string `json:"key_id"`
 	KeyName string `json:"key_name"`
-	Model   string `json:"model"`
-	Path    string `json:"path"`
+	// ClientKey 是"哪把客户端 key 打进来的"（ck1/ck2…，按 config 里的顺序编号）。
+	// 号池侧的 KeyID/KeyName 只回答"用了哪个上游号"，回答不了"谁在制造 400"——
+	// 没有这一列，861/862 个请求病只能记成"来源未知"。
+	ClientKey string `json:"client_key,omitempty"`
+	Model     string `json:"model"`
+	Path      string `json:"path"`
 
 	Status    int   `json:"status"`
 	LatencyMS int64 `json:"latency_ms"`
@@ -58,6 +62,14 @@ type Entry struct {
 
 	ClientIP string `json:"client_ip,omitempty"`
 	UA       string `json:"ua,omitempty"`
+
+	// Summary 标记"这是失败请求的合计行"，不是一次真实的尝试。
+	//
+	// 一个请求失败了 N 次会写 N 条尝试行 + 1 条合计行（带 2×insufficient_quota
+	// 这类压缩串），方便运维一眼看全貌。但合计行没有号、没有耗时，如果参与
+	// 统计，失败数会被放大成"尝试数"（实测 4872 条 vs 1635 个失败请求）。
+	// 所以聚合/历史查询默认排除它，展示层可以显式要求包含。
+	Summary bool `json:"summary,omitempty"`
 }
 
 // Filter 是归档查询条件，字段与面板筛选一一对应。
@@ -69,9 +81,14 @@ type Filter struct {
 	Since  time.Time
 	Until  time.Time
 	Limit  int
+	// IncludeSummary 让合计行进结果。默认排除：它是"请求的结论"，不是"一次尝试"。
+	IncludeSummary bool
 }
 
 func (f Filter) match(e Entry) bool {
+	if e.Summary && !f.IncludeSummary {
+		return false
+	}
 	bad := e.Error != "" || e.Status >= 400
 	switch f.Status {
 	case "bad":

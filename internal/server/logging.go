@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"trpool/internal/fault"
+	"trpool/internal/httpauth"
 	"trpool/internal/pool"
 	"trpool/internal/reqlog"
 )
@@ -32,7 +33,7 @@ func (s *Server) noteFailure(r *http.Request, reqID string, lease *pool.Lease,
 	}
 	e := reqlog.Entry{
 		Time: time.Now(), RequestID: reqID,
-		Model: model, Path: path,
+		Model: model, Path: path, ClientKey: s.clientTag(r),
 		Status: status, LatencyMS: time.Since(start).Milliseconds(), TTFBMS: time.Since(start).Milliseconds(),
 		Attempt: attempt, TraceID: trace, Error: errText,
 		Canonical: string(v.Canonical), RuleID: v.RuleID,
@@ -44,6 +45,47 @@ func (s *Server) noteFailure(r *http.Request, reqID string, lease *pool.Lease,
 	}
 	s.d.Log.Record(e)
 	s.logLine(e)
+}
+
+// noteSummary 记"这个请求最终失败了"的合计行：一次请求只写一条，
+// 把 N 次尝试压成一行（2×insufficient_quota(...) 1×rate_limit_exceeded(...)）。
+//
+// 为什么单独一个函数而不是 noteFailure(..., nil, ...)：前者带 Summary 标记，
+// 聚合与历史查询默认把它排除——否则"失败请求数"会被算成"失败尝试数"。
+func (s *Server) noteSummary(r *http.Request, reqID, model, path string,
+	v fault.Verdict, attempts int, start time.Time, failures []fault.Verdict) {
+
+	errText := summarize(failures)
+	if errText == "" {
+		errText = string(v.Canonical)
+	}
+	e := reqlog.Entry{
+		Time: time.Now(), RequestID: reqID, Summary: true,
+		Model: model, Path: path, ClientKey: s.clientTag(r),
+		Status: v.HTTP(), LatencyMS: time.Since(start).Milliseconds(),
+		Attempt: attempts, Error: errText,
+		Canonical: string(v.Canonical), RuleID: v.RuleID,
+		RawStatus: v.Status, RawCode: v.RawCode, RawMessage: truncate(v.Message, 400),
+		ClientIP: clientIP(r), UA: truncate(r.UserAgent(), 160),
+	}
+	s.d.Log.Record(e)
+	s.logLine(e)
+}
+
+// clientTag 把请求里的客户端 key 映射成稳定短编号（ck1/ck2…，按 config 顺序）。
+//
+// 只给序号、不给任何密钥片段：日志要回答"是谁"，不需要能反推出密钥。
+func (s *Server) clientTag(r *http.Request) string {
+	tok, _ := httpauth.Credential(r)
+	if tok == "" {
+		return ""
+	}
+	for i, k := range s.d.Live.Load().ClientKeys {
+		if httpauth.VerifyToken(tok, k) {
+			return "ck" + strconv.Itoa(i+1)
+		}
+	}
+	return ""
 }
 
 // logLine 是每请求一行的运维日志（对齐 workbuddy2api 的 logfmt 形态）。

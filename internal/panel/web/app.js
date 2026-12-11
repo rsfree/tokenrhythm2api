@@ -285,6 +285,14 @@ function renderOverview() {
   $('kSpent').textContent = money(t.spent || 0);
   $('kBudget').textContent = t.budget > 0 ? `充值池 ¥${money(t.budget)}` : '充值池 未设置';
 
+  // 可用余额：只算"现在能派单的号"的本地记账余额（budget - spent）。
+  // 停用/欠费号的钱花不出去，算进来会让"快没钱了"这件事看着很安全。
+  $('kBalance').textContent = money(t.balance || 0);
+  const balSub = [];
+  if (t.balance_unknown) balSub.push(`${t.balance_unknown} 个号未填充值额`);
+  if (t.balance_low) balSub.push(`${t.balance_low} 个号低于 ¥${money(t.balance_floor || 0)}`);
+  $('kBalanceSub').textContent = balSub.length ? balSub.join(' · ') : '可用号余额合计';
+
   const counts = {};
   (d.keys || []).forEach((k) => { counts[k.state] = (counts[k.state] || 0) + 1; });
   $('kStates').textContent = Object.keys(counts).length
@@ -350,6 +358,11 @@ function renderBatchKv(d) {
     ['运行态', `会话 ${b.sessions ?? 0} · 在途 ${b.total_inflight ?? 0} · 粘性任务 ${b.sticky_tasks ?? 0}`],
     ['策略', `${p.strategy || '—'} · topK ${p.top_k ?? '—'} · 单号上限 ${p.max_in_flight ?? '—'}`],
   ];
+  // 模型级熔断：这一段是"多个号同时 503"之后才会出现的，平时不占行。
+  const outs = d.outages || [];
+  if (outs.length) {
+    rows.push(['上游熔断', outs.map((o) => `${o.model} · 剩 ${fmtDur(Math.max(0, Math.ceil((new Date(o.until) - Date.now()) / 1000)))} · 连续 ${o.hits} 次`).join('；')]);
+  }
   $('batchKv').innerHTML = rows.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join('');
   $('batchHint').textContent = mode === 'off'
     ? '全池平分'
@@ -363,7 +376,8 @@ function renderErrFeed(d) {
       <div class="msg">${mh.map((h) => `${esc(h.model)} · ${h.keys} 个号 · ${h.kind === 'denied' ? '未开通' : '限流'} · 最早 ${h.earliest_left ? fmtDur(h.earliest_left) : '—'} 恢复`).join('；')}</div>
     </div>` : '';
   const scanned = (d.logs || []).length;
-  const bad = (d.logs || []).filter((l) => l.error || (l.status >= 400)).slice(0, 8);
+  // 排除失败请求的"合计行"：它和尝试行成对出现，一起展示等于同一次失败刷两遍。
+  const bad = (d.logs || []).filter((l) => !l.summary && (l.error || (l.status >= 400))).slice(0, 8);
   if (!bad.length) {
     // 说清窗口：累计失败数可能是历史账本里的，日志环只覆盖最近若干条
     $('errFeed').innerHTML = mhHtml + (scanned
@@ -808,7 +822,7 @@ function renderLogsTable() {
       const note = l.error || l.note || (l.attempt > 1 ? `第 ${l.attempt} 次尝试成功` : '');
       return `<tr>
         <td class="muted mono" title="${esc(l.request_id || '')}">${mmddhhmm(l.time)}</td>
-        <td>${esc(l.key_name || '—')}</td>
+        <td>${l.summary ? '<span class="chip" title="这次请求的合计结论，不是一次尝试">合计</span>' : esc(l.key_name || '—')}</td>
         <td><code>${esc(l.model || '—')}</code></td>
         <td class="${ok ? 'ok' : 'bad'}">${l.status || '—'}</td>
         <td class="num">${l.latency_ms}ms</td>

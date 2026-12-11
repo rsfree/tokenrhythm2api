@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"trpool/internal/config"
+	"trpool/internal/fault"
 	"trpool/internal/livecfg"
 	"trpool/internal/pool"
 	"trpool/internal/reqlog"
@@ -244,5 +245,50 @@ func TestPanelLogsAndStatic(t *testing.T) {
 	resp, js := h.call(t, http.MethodGet, "/panel/app.js", "", false)
 	if resp.StatusCode != 200 || len(js) == 0 {
 		t.Fatal("app.js 没取到")
+	}
+}
+
+// 总览要能回答"现在还能烧多少钱"：只算能派单的号，停用/欠费号的钱花不出去，
+// 算进去会让"快没钱了"看起来像很安全。
+func TestPanelAvailableBalance(t *testing.T) {
+	h := newPanelHarness(t)
+	ka, err := h.pool.Add("a", "sk_tr_a_1", 1, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kb, err := h.pool.Add("b", "sk_tr_b_1", 1, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kc, err := h.pool.Add("c", "sk_tr_c_1", 1, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// a 烧掉 5：余额 5
+	h.pool.Record(ka.ID, 0, 0, 5)
+	// c 欠费停用：哪怕还有 5 块也不该算进"可用余额"
+	h.pool.MarkFail(kc.ID, pool.Outcome{Kind: fault.Quota, Message: "402 INSUFFICIENT_BALANCE"})
+	_ = kb
+
+	_, body := h.call(t, http.MethodGet, "/panel/api/state", "", true)
+	var m struct {
+		Totals struct {
+			Balance        float64 `json:"balance"`
+			BalanceUnknown int     `json:"balance_unknown"`
+			BalanceLow     int     `json:"balance_low"`
+			Healthy        int     `json:"healthy"`
+		} `json:"totals"`
+	}
+	if err := json.Unmarshal([]byte(body), &m); err != nil {
+		t.Fatalf("state 不是 JSON: %v", err)
+	}
+	if got, want := m.Totals.Balance, 25.0; got != want {
+		t.Fatalf("可用余额应为 %.2f（a 剩 5 + b 20），实际 %.2f；body=%s", want, got, body)
+	}
+	if m.Totals.BalanceUnknown != 0 {
+		t.Fatalf("两把号都有充值额，未知计数应为 0，实际 %d", m.Totals.BalanceUnknown)
+	}
+	if m.Totals.Healthy != 2 {
+		t.Fatalf("可用号应为 2（c 已停用），实际 %d", m.Totals.Healthy)
 	}
 }
