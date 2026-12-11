@@ -106,7 +106,12 @@ func TestModelsOnlyProbeDoesNotReviveStopped(t *testing.T) {
 }
 
 // 但 invalid（401）是"密钥失效"，/v1/models 通了就该放回来——这是它的唯一自动恢复通道。
-func TestModelsOnlyProbeRevivesInvalid(t *testing.T) {
+// 没配探活模型时，/v1/models 200 不能复活 401 号。
+//
+// 依据（2026-12-11 线上）：/v1/models 对"chat 已失效"的密钥照样 200，
+// 于是 401 号被每 2 分钟的自动探活反复救活、再被抽中、再 401；
+// 面板 invalid 永远是 0，失效状态形同虚设。
+func TestModelsOnlyProbeDoesNotReviveInvalid(t *testing.T) {
 	pan, p := newProbePanel(t, "", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = io.WriteString(w, `{"data":[]}`)
@@ -116,9 +121,15 @@ func TestModelsOnlyProbeRevivesInvalid(t *testing.T) {
 	if got := stateOf(p); got != "invalid" {
 		t.Fatalf("前置条件：应先变 invalid，实际 %s", got)
 	}
-	pan.probeOne(context.Background(), id, probeKey)
-	if got := stateOf(p); got != "active" {
-		t.Fatalf("401 号探活通过应恢复可用，实际 %s", got)
+	res := pan.probeOne(context.Background(), id, probeKey)
+	if !res.OK {
+		t.Fatalf("模型列表可读应算 OK，实际 %s", res.Error)
+	}
+	if res.Error == "" {
+		t.Fatal("应提示'未配探活模型、不改号状态'，否则面板看着像复活了")
+	}
+	if got := stateOf(p); got != "invalid" {
+		t.Fatalf("只打模型列表不应清 invalid，实际 %s", got)
 	}
 }
 

@@ -103,12 +103,28 @@ func (p *Panel) handleState(w http.ResponseWriter, r *http.Request) {
 	pcfg := p.d.Pool.Config()
 	var totalSpent, totalBudget float64
 	healthy := 0
+	// 可用余额 = 现在真能派单的号还剩多少钱（本地记账口径 budget - spent）。
+	//
+	// 只统计 active/cooling 的号：exhausted/invalid/blocked 的钱要么已经烧完、
+	// 要么花不出去，算进来会让"可用余额"虚高，反而掩盖"快没钱了"这件事。
+	// Budget<=0 的号是"没填充值额"，余额未知，单独计数，不并进金额。
+	var availBalance float64
+	unknownBalance, lowBalance := 0, 0
 	for _, v := range views {
 		totalSpent += v.Spent
 		totalBudget += v.Budget
 		// 冷却中且没到期的不算"可用"：面板上的可用数要能直接对上"派单能落到几个号"。
-		if v.Enabled && (v.State == "active" || (v.State == "cooling" && v.CooldownLeft <= 0)) {
+		usable := v.Enabled && (v.State == "active" || (v.State == "cooling" && v.CooldownLeft <= 0))
+		if usable {
 			healthy++
+			if v.Balance < 0 {
+				unknownBalance++
+			} else {
+				availBalance += v.Balance
+				if v.Balance <= pcfg.CreditFloor {
+					lowBalance++
+				}
+			}
 		}
 	}
 	reqs, errs, _, _, dailyCost := p.d.Daily.Total()
@@ -142,7 +158,10 @@ func (p *Panel) handleState(w http.ResponseWriter, r *http.Request) {
 		"totals": map[string]any{
 			"requests": reqs, "errors": errs, "spent": totalSpent, "budget": totalBudget,
 			"healthy": healthy, "cost": dailyCost,
+			"balance": availBalance, "balance_unknown": unknownBalance,
+			"balance_low": lowBalance, "balance_floor": pcfg.CreditFloor,
 		},
+		"outages":      p.d.Pool.Outages(),
 		"days":         p.d.Daily.Last(14),
 		"logs":         logs,
 		"capacity":     capSnap,
@@ -177,6 +196,9 @@ func (p *Panel) handleLogs(w http.ResponseWriter, r *http.Request) {
 		Model:  q.Get("model"),
 		Text:   q.Get("text"),
 		Limit:  n,
+		// 默认排除失败请求的合计行：它是"这个请求的结论"，不是一次尝试。
+		// 带上会把失败数放大成尝试数（实测 4872 条 vs 1635 个请求）。
+		IncludeSummary: q.Get("summary") == "1",
 	}
 	if v := q.Get("since"); v != "" {
 		if t, err := time.Parse(time.RFC3339, v); err == nil {
@@ -439,10 +461,13 @@ func (p *Panel) probeOne(ctx context.Context, id, secret string) probeResult {
 	res := probeResult{ID: id, Name: name, Model: model, OK: err == nil, Latency: time.Since(start).Milliseconds()}
 	if err == nil {
 		if model == "" {
-			p.d.Pool.MarkAuthOK(id)
-		} else {
-			p.d.Pool.MarkOK(id)
+			// 没配探活模型：只证明"密钥能读模型列表"，证明不了生成能力。
+			// 2026-12-11 的证据是 /v1/models 对 401 号照样 200，据此清 invalid
+			// 等于把失效号每轮探活又放回池子。所以只回报，不改状态。
+			res.Error = "只验证了密钥可读模型列表（未配探活模型，不改号状态；去「配置 → 探活 → 模型」真跑一次生成）"
+			return res
 		}
+		p.d.Pool.MarkOK(id)
 		return res
 	}
 

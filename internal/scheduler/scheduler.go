@@ -238,6 +238,25 @@ func (s *Scheduler) ProbeInvalid(ctx context.Context) {
 	if s.d.Live != nil {
 		model, maxTokens = s.d.Live.Load().Probe()
 	}
+	// 没配探活模型就别自动复活 invalid 号。
+	//
+	// 证据（2026-12-11）：`/v1/models` 对"已失效但可读模型列表"的密钥照样 200，
+	// 于是 1205_13 / 1206_2 这类 401 号每 2 分钟被救活一次、再被抽中、再 401，
+	// 面板上 invalid 永远是 0——失效状态形同虚设，还白烧上游调用。
+	// 想恢复就配 auto_probe.model（真跑 1 token 生成），或人工点「恢复」。
+	if model == "" {
+		n := 0
+		for _, v := range s.d.Pool.Views() {
+			if v.Enabled && v.State == "invalid" {
+				n++
+			}
+		}
+		if n > 0 {
+			log.Printf("自动探活跳过：%d 个无效号待处理，但 auto_probe.model 为空——"+
+				"只打 /v1/models 证明不了生成能力，不能据此复活（请配置探活模型或人工恢复）", n)
+		}
+		return
+	}
 	for _, v := range s.d.Pool.Views() {
 		if !v.Enabled || v.State != "invalid" {
 			continue
@@ -250,12 +269,7 @@ func (s *Scheduler) ProbeInvalid(ctx context.Context) {
 		err := s.probe(c, secret, model, maxTokens)
 		cancel()
 		if err == nil {
-			if model == "" {
-				// 只证明密钥有效：不能顺手复活欠费/冻结的号。
-				s.d.Pool.MarkAuthOK(v.ID)
-			} else {
-				s.d.Pool.MarkOK(v.ID)
-			}
+			s.d.Pool.MarkOK(v.ID)
 			log.Printf("探活成功，号 %s 已恢复", v.Name)
 			continue
 		}
