@@ -12,7 +12,9 @@
     "read_timeout": "300s",
     "body_limit_mb": 64,
     "stream_keepalive": "15s",
-    "shutdown_timeout": "10s"
+    "shutdown_timeout": "10s",
+    "param_fix": true,
+    "thinking_required_models": ["minimax-m3.1"]
   },
 
   "pool": {
@@ -31,6 +33,7 @@
     "model_block_base": "6h",
     "model_block_max": "24h",
     "model_rate_cooldown": "30s",
+    "model_outage_cooldown": "30s",
 
     "credit_floor": 0.5,
     "idle_weight_per_hour": 0.5,

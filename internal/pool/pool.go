@@ -34,6 +34,8 @@ type Pool struct {
 	batch  []string
 	// elastic 是 429 驱动的窗口弹性状态（不落盘）。
 	elastic elasticState
+	// outages 是"模型级上游不可用"的短熔断（不落盘：重启即视为可试）。
+	outages map[string]*Outage
 
 	sessions *session.Table
 	onChange func()

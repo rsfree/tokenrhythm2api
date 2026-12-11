@@ -182,6 +182,12 @@ type PoolConfig struct {
 	// 余额低于该值（CNY）且模型收费时不再派单。0 表示不启用保底。
 	CreditFloor float64 `json:"credit_floor"`
 
+	// 模型级上游不可用（503 LITELLM_UNAVAILABLE 这类"换号也救不了"）的短熔断时长。
+	//
+	// nil / 缺省 = 30s；0 = 关闭。为什么需要：实测 183 个请求各撞 3 把号才回 503，
+	// 白烧 549 次上游调用，而这段时间里没有任何一把号是能用的。
+	ModelOutageCooldown *Duration `json:"model_outage_cooldown"`
+
 	// 闲置补偿：每小时未使用带来的权重增益，以及增益上限
 	IdleWeightPerHour float64 `json:"idle_weight_per_hour"`
 	IdleWeightMax     float64 `json:"idle_weight_max"`
@@ -236,6 +242,17 @@ type PoolConfig struct {
 	Warmup        Warmup        `json:"warmup"`
 }
 
+// OutageCooldown 返回生效的模型级熔断时长，0 表示关闭。
+func (p PoolConfig) OutageCooldown() time.Duration {
+	if p.ModelOutageCooldown == nil {
+		return 0
+	}
+	if d := p.ModelOutageCooldown.Duration(); d > 0 {
+		return d
+	}
+	return 0
+}
+
 // ServerConfig 是入站 HTTP 的行为参数。
 type ServerConfig struct {
 	// 入站请求读取（含 body 上传）总时长上限；大上下文经反代转发超时会 400。
@@ -246,6 +263,26 @@ type ServerConfig struct {
 	StreamKeepalive Duration `json:"stream_keepalive"`
 	// 优雅停机预算。
 	ShutdownTimeout Duration `json:"shutdown_timeout"`
+
+	// ParamFix 打开"入站参数必拒形态"的最小改写（默认开）。
+	//
+	// 依据：2026-12-11 归档里 256 个请求被上游以
+	// `invalid params, model "MiniMax-M3.1-Flash" requires adaptive thinking;
+	// reasoning effort none is not allowed` 拒绝——该模型强制 adaptive thinking，
+	// 客户端显式传 reasoning_effort=none 就是必拒。删掉这个显式 none（不是塞别的
+	// 值）等于让它用模型自己的默认档，语义不变、请求可通。
+	ParamFix *bool `json:"param_fix"`
+	// ThinkingModels 是需要"删 reasoning_effort=none"的模型族前缀（小写，前缀匹配）。
+	// 空 = 用内置默认值（见 params.DefaultThinkingFamilies）。
+	ThinkingModels []string `json:"thinking_required_models"`
+}
+
+// ParamFixOn 报告是否启用入站参数改写（缺省开）。
+func (c ServerConfig) ParamFixOn() bool {
+	if c.ParamFix == nil {
+		return true
+	}
+	return *c.ParamFix
 }
 
 // LoggingConfig 是请求日志与归档。
@@ -506,6 +543,15 @@ func (c *Config) normalize() {
 	}
 	if p.ModelRateCooldown.Duration() <= 0 {
 		p.ModelRateCooldown = Duration(30 * time.Second)
+	}
+	// nil = 没配（30s）；0 = 显式关闭。
+	if p.ModelOutageCooldown == nil {
+		d := Duration(30 * time.Second)
+		p.ModelOutageCooldown = &d
+	}
+	if p.ModelOutageCooldown.Duration() < 0 {
+		zero := Duration(0)
+		p.ModelOutageCooldown = &zero
 	}
 	if p.UpstreamTimeout.Duration() <= 0 {
 		p.UpstreamTimeout = Duration(300 * time.Second)
