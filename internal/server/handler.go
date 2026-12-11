@@ -12,6 +12,7 @@ import (
 
 	"trpool/internal/fault"
 	"trpool/internal/httpauth"
+	"trpool/internal/params"
 	"trpool/internal/pool"
 	"trpool/internal/reqlog"
 	"trpool/internal/session"
@@ -109,6 +110,14 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	model := meta.Model
+	// 入站参数必拒形态的最小改写（见 internal/params）。只改 body，不碰路由。
+	fixNote := ""
+	if s.d.Cfg.Server.ParamFixOn() && path == "/v1/chat/completions" {
+		if nb, notes := params.Fix(model, body, s.d.Cfg.Server.ThinkingModels); nb != nil {
+			body = nb
+			fixNote = strings.Join(notes, "；")
+		}
+	}
 	paid := s.d.Prices.Paid(model)
 	// 会话指纹只对"有对话内容"的请求有意义；/v1/models 这类没有 body 的自然算不出来。
 	pcfg := s.d.Pool.Config()
@@ -142,9 +151,42 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 	if !stream {
 		budget = hopCap + pcfg.RetryReserve.Duration()
 	}
-	// 重试门槛跟着单跳上限走：固定 5s 对 300s 的预算合适，但单跳本身只有
-	// 几百毫秒时（窄预算配置）会把所有重试都挡掉，所以按 1/5 封顶。
-	retryFloor := min(minAttemptBudget, hopCap/5)
+	// 重试门槛：剩余预算得够"一次有意义的重试"，不是"够发出去"。
+	//
+	// 老实现是 min(5s, hopCap/5)=5s，等于只看"还能不能发出一包"。
+	// 证据（2026-12-11 归档，46468 请求）：548 个 504 里 524 个撞了第二个号——
+	// 首跳吃满 300s 后只剩 retry_reserve=30s，第二跳拿 30s 去打一个 p50=144s
+	// 的模型，回收率 0%，客户端还多等 30s、上游多烧一次调用。
+	//
+	// 现在要求剩余 >= 单跳的一半：超时那类不再做无效第二跳；而 5xx/429 这类
+	// 秒回的错误剩余预算本来就近满额，重试照旧不受影响。
+	retryFloor := hopCap / 2
+	if retryFloor < minAttemptBudget {
+		// 窄预算（单跳本身只有几百毫秒，多为测试或特殊配置）：相对门槛会低到
+		// 不具参考意义，改用"单跳上限"本身封顶——既不挡掉唯一一次机会，
+		// 也不让几毫秒的残余预算再发一跳。
+		retryFloor = min(hopCap, minAttemptBudget)
+	}
+
+	// 模型级上游熔断：窗口内直接 503 + Retry-After，不打上游、不占租约。
+	// 证据：183 个请求各撞 3 把号才回 503（LITELLM_UNAVAILABLE），白烧 549 次调用。
+	if cd := pcfg.OutageCooldown(); cd > 0 {
+		if o, ok := s.d.Pool.Outage(model); ok {
+			left := o.Left(time.Now())
+			v := fault.Verdict{
+				Canonical:  fault.CServerOverloaded,
+				Kind:       fault.Upstream,
+				RuleID:     "pool.model_outage",
+				Message:    "该模型上游不可用（熔断中）: " + o.Reason,
+				RetryAfter: time.Duration(left) * time.Second,
+			}
+			s.stats.Failed.Add(1)
+			s.noteFailure(r, reqID, nil, model, path, v, 0, start, "", v.Message)
+			s.writeFault(w, r, reqID, v, "")
+			s.d.Daily.Add(time.Now(), 0, 0, 0, true)
+			return
+		}
+	}
 
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		remaining := budget - time.Since(start)
@@ -290,7 +332,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 		if guard != nil {
 			guard.Head() // 响应头到手，从"等首字节"切到"逐帧空闲"判活
 		}
-		s.deliver(w, r, res, lease, model, path, stream, attempt, start, isVideoCreate, reqID, guard)
+		s.deliver(w, r, res, lease, model, path, stream, attempt, start, isVideoCreate, reqID, guard, fixNote)
 		cancel()
 		return
 	}
@@ -301,7 +343,13 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		final = fault.Verdict{Canonical: fault.CUnknown, Kind: fault.Upstream, RuleID: "pool.no_attempt"}
 	}
-	s.noteFailure(r, reqID, nil, model, path, final, used, start, "", summarize(failures))
+	s.noteSummary(r, reqID, model, path, final, used, start, failures)
+	// 同一模型在 >=2 把号上撞出同一个 5xx：不是某把号坏了，是这个模型的上游
+	// 整体不可用。下一个请求不必再撞 3 把号——直接熔断一个短窗口。
+	if cd := pcfg.OutageCooldown(); cd > 0 &&
+		final.Canonical == fault.CServerOverloaded && len(tried) >= 2 {
+		s.d.Pool.TripOutage(model, valueOr(final.Message, "上游不可用"), cd)
+	}
 	s.writeFault(w, r, reqID, final, "")
 	s.d.Daily.Add(time.Now(), 0, 0, 0, true)
 }
@@ -418,14 +466,18 @@ func (s *Server) timeoutFor(video bool) time.Duration {
 // guard 只在流式路径上非空：它负责"出字后卡住"的判活，并把中断归因说清楚。
 func (s *Server) deliver(w http.ResponseWriter, r *http.Request, res *upstream.Result, lease *pool.Lease,
 	model, path string, stream bool, attempt int, start time.Time, isVideoCreate bool, reqID string,
-	guard *streamGuard) {
+	guard *streamGuard, fixNote string) {
 
 	entry := reqlog.Entry{
 		Time: time.Now(), RequestID: reqID,
 		KeyID: lease.KeyID, KeyName: lease.Name, Model: model, Path: path,
-		Status: res.Status, Stream: stream, Attempt: attempt,
+		ClientKey: s.clientTag(r),
+		Status:    res.Status, Stream: stream, Attempt: attempt,
 		Fallback: lease.Fallback, TraceID: res.TraceID,
 		ClientIP: clientIP(r), UA: truncate(r.UserAgent(), 160),
+	}
+	if fixNote != "" {
+		entry.Note = fixNote
 	}
 
 	if res.Stream != nil {
@@ -460,6 +512,7 @@ func (s *Server) deliver(w http.ResponseWriter, r *http.Request, res *upstream.R
 		}
 		s.d.Pool.Record(lease.KeyID, u.Prompt, u.Completion, cost)
 		s.d.Pool.Release(lease, pool.Outcome{Model: model})
+		entry.Note = joinNote(fixNote, entry.Note)
 		s.d.Log.Record(entry)
 		s.d.Daily.Add(entry.Time, u.Prompt, u.Completion, cost, false)
 		s.logLine(entry)
@@ -498,6 +551,7 @@ func (s *Server) deliver(w http.ResponseWriter, r *http.Request, res *upstream.R
 		// 上游的 cost_cny 是本地记账要用的进货价，先洗掉就只剩 0 了。
 		_, _ = w.Write(s.scrub.Body(res.Body))
 	}
+	entry.Note = joinNote(fixNote, entry.Note)
 	s.d.Log.Record(entry)
 	s.d.Daily.Add(entry.Time, u.Prompt, u.Completion, cost, false)
 	s.logLine(entry)
@@ -679,4 +733,23 @@ func truncate(s string, n int) string {
 		return s
 	}
 	return s[:n]
+}
+
+func valueOr(s, fallback string) string {
+	if strings.TrimSpace(s) == "" {
+		return fallback
+	}
+	return s
+}
+
+// joinNote 把"入站参数改写"的说明与运行期备注合并，两者都不能被对方覆盖。
+func joinNote(fix, note string) string {
+	switch {
+	case fix == "":
+		return note
+	case note == "":
+		return fix
+	default:
+		return fix + "；" + note
+	}
 }
