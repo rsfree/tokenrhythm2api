@@ -476,9 +476,8 @@ func (s *Server) deliver(w http.ResponseWriter, r *http.Request, res *upstream.R
 		Fallback: lease.Fallback, TraceID: res.TraceID,
 		ClientIP: clientIP(r), UA: truncate(r.UserAgent(), 160),
 	}
-	if fixNote != "" {
-		entry.Note = fixNote
-	}
+	// 参数改写的说明不能在这里直接写成 Note：下面几个分支还会写 Note
+	// （客户端断开/usage 估算），末尾统一 joinNote 一次，避免重复拼接。
 
 	if res.Stream != nil {
 		defer res.Close()
